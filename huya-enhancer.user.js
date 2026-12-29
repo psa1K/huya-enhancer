@@ -2,7 +2,7 @@
 // @name         虎牙直播增强
 // @namespace    https://github.com/psa1K
 // @icon         https://www.huya.com/favicon.ico
-// @version      1.5.0
+// @version      1.6.0
 // @description  功能：虎牙直播跳过扫码限制、自动切换最高画质、自动切换指定画质、自动进入剧场模式、屏蔽广告推广/礼物特效/推荐直播，支持脚本菜单与播放器内嵌齿轮入口配置
 // @author       psa1K
 // @match        *://*.huya.com/*
@@ -41,6 +41,11 @@
 				"#sidebarBanner",
 				".sidebar-banner",
 				"#match-cms-content", // 赛事 CMS 嵌入
+				"#huya-ab", // 播放器角标 / 覆盖广告层
+				"#huya-ab-fixed", // 播放器左下角固定广告位
+				"#diyxhcpop", // DIY 小黄车弹窗（内嵌 yaoguo.com iframe）
+				"#xhcpop",
+				".ad-open-vip-btn", // 播放器「开通VIP免广告」按钮
 			],
 		},
 		{
@@ -74,11 +79,21 @@
 		},
 	];
 	const BLOCK_STYLE_ID = "huya-enhancer-block-style";
+	let adSkipReady = false;
+	// 播放器分屏/贴片广告会把正片节点搬入容器内部，不能用 display:none，
+	// 改由定向 MutationObserver（仅监听直接子节点）在广告出现时点击关闭/跳过按钮
+	const PLAYER_AD_SKIP_RETRY_MS = 500;
+	const PLAYER_AD_SKIP_MAX_RETRIES = 20;
+	const PLAYER_AD_SKIP_RULES = [
+		{ container: ".new-reward-ab-container", closeSelectors: [".ab-close-2", ".ab-close"] },
+		{ container: ".pre-ab-new-wrap, .pre-ab-wrap", closeSelectors: [".ab-skip", ".ab-close-2", ".ab-close"] },
+	];
 
 	const gmGet = (key, def) => (typeof GM_getValue === "function" ? GM_getValue(key, def) : def);
 	const gmSet = (key, val) => {
 		if (typeof GM_setValue === "function") GM_setValue(key, val);
 	};
+	const isBlockAdsEnabled = () => Boolean(gmGet("blockAds", true));
 	const getViewMode = () => gmGet("viewMode", DEFAULT_VIEW_MODE);
 	const getTargetQuality = () => gmGet("targetQuality", DEFAULT_TARGET_QUALITY);
 
@@ -100,6 +115,9 @@
 			.filter((g) => gmGet(g.key, g.def))
 			.reduce((acc, g) => acc.concat(g.selectors), []);
 		style.textContent = selectors.map((s) => s + "{display:none !important;}").join("\n");
+		if (adSkipReady && isBlockAdsEnabled()) {
+			scheduleSkipPlayerAds();
+		}
 	}
 
 	let elapsed = 0;
@@ -382,6 +400,117 @@
 			if (observeGiftBar()) { ensureSettingsEntry(); clearInterval(retry); }
 		}, POLL_INTERVAL_MS);
 		setTimeout(() => { ensureSettingsEntry(); clearInterval(retry); }, MAX_WAIT_MS);
+	}
+
+	// ---------- 播放器分屏 / 贴片广告自动关闭 ----------
+	let playerAdObserver = null;
+	let observedPlayerWrap = null;
+	let observedVideoContainer = null;
+	let adSkipDebounce = 0;
+	let adSkipRetryTimer = 0;
+	let adSkipRetries = 0;
+	const adLastClickAt = new WeakMap();
+
+	function isVisibleEl(el) {
+		if (!el || typeof el.getBoundingClientRect !== "function") return false;
+		const cs = getComputedStyle(el);
+		if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+		const r = el.getBoundingClientRect();
+		return r.width > 0 && r.height > 0;
+	}
+
+	function clearAdSkipRetry() {
+		if (adSkipRetryTimer) {
+			clearInterval(adSkipRetryTimer);
+			adSkipRetryTimer = 0;
+		}
+		adSkipRetries = 0;
+	}
+
+	function trySkipPlayerAds() {
+		if (!isBlockAdsEnabled()) {
+			clearAdSkipRetry();
+			return;
+		}
+		const now = Date.now();
+		let hasActiveAd = false;
+		PLAYER_AD_SKIP_RULES.forEach((rule) => {
+			const nodes = document.querySelectorAll(rule.container);
+			for (let i = 0; i < nodes.length; i++) {
+				const container = nodes[i];
+				if (!isVisibleEl(container)) continue;
+				hasActiveAd = true;
+				const lastClick = adLastClickAt.get(container) || 0;
+				// 贴片广告关闭有约 1s 退出动画，避免动画期间重复点击
+				if (now - lastClick < 1500) continue;
+				for (let j = 0; j < rule.closeSelectors.length; j++) {
+					const btn = container.querySelector(rule.closeSelectors[j]);
+					if (btn && isVisibleEl(btn)) {
+						adLastClickAt.set(container, now);
+						btn.click();
+						break;
+					}
+				}
+			}
+		});
+
+		if (!hasActiveAd) {
+			clearAdSkipRetry();
+			return;
+		}
+		// 仅在广告存在期间轻量重试（如关闭按钮延迟出现或等待绑定），广告移除即停
+		if (!adSkipRetryTimer) {
+			adSkipRetries = 0;
+			adSkipRetryTimer = setInterval(() => {
+				adSkipRetries++;
+				if (adSkipRetries >= PLAYER_AD_SKIP_MAX_RETRIES || !isBlockAdsEnabled()) {
+					clearAdSkipRetry();
+					return;
+				}
+				trySkipPlayerAds();
+			}, PLAYER_AD_SKIP_RETRY_MS);
+		}
+	}
+
+	function scheduleSkipPlayerAds() {
+		if (!isBlockAdsEnabled()) {
+			clearAdSkipRetry();
+			return;
+		}
+		if (adSkipDebounce) return;
+		// 轻微延迟，等待虎牙挂载后完成关闭/跳过按钮事件绑定
+		adSkipDebounce = setTimeout(() => {
+			adSkipDebounce = 0;
+			trySkipPlayerAds();
+		}, 60);
+	}
+
+	function observePlayerAds() {
+		if (typeof MutationObserver !== "function") return false;
+		const pw = document.getElementById("player-wrap");
+		const vc = document.getElementById("videoContainer");
+		if (!pw && !vc) return false;
+		if (playerAdObserver && observedPlayerWrap === pw && observedVideoContainer === vc) return true;
+		if (playerAdObserver) playerAdObserver.disconnect();
+		playerAdObserver = new MutationObserver(scheduleSkipPlayerAds);
+		// 仅监听直接子节点，避开深层弹幕/进度条高频变动
+		if (pw) playerAdObserver.observe(pw, { childList: true });
+		if (vc) playerAdObserver.observe(vc, { childList: true });
+		observedPlayerWrap = pw;
+		observedVideoContainer = vc;
+		return true;
+	}
+
+	adSkipReady = true;
+	scheduleSkipPlayerAds();
+	if (!observePlayerAds()) {
+		const adObsRetry = setInterval(() => {
+			if (observePlayerAds()) {
+				scheduleSkipPlayerAds();
+				clearInterval(adObsRetry);
+			}
+		}, POLL_INTERVAL_MS);
+		setTimeout(() => { clearInterval(adObsRetry); }, MAX_WAIT_MS);
 	}
 
 	// 只读取画质名（li 内第一个 span），避免"扫码即享"等徽标文本干扰匹配
